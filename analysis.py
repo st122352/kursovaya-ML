@@ -29,6 +29,36 @@ def orientation(x):
     return np.column_stack((w, c, w*c))
 
 
+def angular(x):
+    a = np.deg2rad(x[:, 1])
+    c, s = np.cos(a)**2, np.sin(a)**2
+    return np.column_stack((x, c*c, s, s*c))
+
+
+def basis(angle):
+    a = np.deg2rad(angle)
+    c, s = np.cos(a)**2, np.sin(a)**2
+    return np.column_stack((c*c, s*s, c*s))
+
+
+def orthotropic(train, test, log, angle):
+    # Fedorov et al. (2012), p. 128, eq. (1): regress 1/E, not E.
+    # A=1/E1, B=1/E2, C=1/G12-2*nu21/E2. C is identifiable as a whole.
+    values = []
+    for w, a in test[KEY].to_numpy():
+        sub = train[train.glass_wt_pct == w]
+        assert angle not in sub.angle_deg.values and a == angle
+        coeff, _, rank, _ = np.linalg.lstsq(basis(sub.angle_deg.to_numpy()),
+                                              1/sub.E_GPa.to_numpy(), rcond=None)
+        A, B, C = coeff
+        if rank != 3 or min(A, B) <= 0 or C <= -2*np.sqrt(A*B):
+            raise ValueError("Nonpositive compliance or unidentifiable coefficients")
+        log.append(dict(held_angle=angle, glass_wt_pct=w, A=A, B=B, C=C,
+                        E1_GPa=1/A, E2_GPa=1/B))
+        values.append(1/(basis([a]) @ coeff).item())
+    return values
+
+
 def candidates():
     models = {
         "Mean": (DummyRegressor(), {}),
@@ -36,6 +66,9 @@ def candidates():
         "cos2": (make_pipeline(FunctionTransformer(orientation), LinearRegression()), {}),
         "Random Forest": (RandomForestRegressor(n_estimators=100, random_state=SEED,
                             n_jobs=1), {"max_depth": [1, 2, 3, 5]}),
+        "RF angles": (make_pipeline(FunctionTransformer(angular),
+                       RandomForestRegressor(n_estimators=100, random_state=SEED, n_jobs=1)),
+                       {"randomforestregressor__max_depth": [1, 2, 3, 5]}),
         "Gradient Boosting": (GradientBoostingRegressor(learning_rate=0.08, random_state=SEED),
                               {"max_depth": [1, 2], "n_estimators": [30, 100]}),
         "XGBoost": (XGBRegressor(learning_rate=0.08, random_state=SEED, n_jobs=1,
@@ -89,18 +122,22 @@ def main():
     stats = data.groupby(KEY)[TARGETS].agg(["mean","std","size"])
     stats.columns = ["_".join(c) for c in stats.columns]
     stats.to_csv(OUT/"measurements.csv")
-    predictions, log = [], []
+    predictions, log, fit_log = [], [], []
     for target in TARGETS:
         for i,j in LeaveOneGroupOut().split(cells, groups=cells.angle_deg):
             train, test = cells.iloc[i], cells.iloc[j]
             angle = int(test.angle_deg.iloc[0])
             assert set(train.angle_deg).isdisjoint(test.angle_deg)
-            for name, p in estimate(train, test, target, angle, log).items():
+            guesses = estimate(train, test, target, angle, log)
+            if target == "E_GPa":
+                guesses["Orthotropic"] = orthotropic(train, test, fit_log, angle)
+            for name, p in guesses.items():
                 for (w,a), obs, pred in zip(test[KEY].values,test[target],p):
                     predictions.append(dict(target=target,model=name,glass_wt_pct=w,
                         angle_deg=a,observed=obs,predicted=pred,error=pred-obs))
         print("Completed",target,flush=True)
     df = pd.DataFrame(predictions)
+    pd.DataFrame(fit_log).to_csv(OUT/"compliance.csv", index=False)
     df.to_csv(OUT/"predictions.csv",index=False)
     grid = pd.DataFrame(log)
     grid.to_csv(OUT/"search.csv",index=False)
